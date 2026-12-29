@@ -20,10 +20,68 @@ import app
 
 
 class VersionReportingTests(unittest.TestCase):
+    def test_image_update_uses_local_commit_relation(self):
+        local, remote = 'a'*40, 'b'*40
+        def get(url, **kwargs):
+            if url.endswith('/commits'):
+                body = [{'sha': remote}]
+            elif url.endswith('/version.json'):
+                if relation == 'no-version':
+                    raise ConnectionError()
+                body = {'version': '1.6.20'}
+            else:
+                if relation == 'offline':
+                    raise ConnectionError()
+                body = {'status': 'ahead' if relation == 'no-version' else relation}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+
+        for relation, update, current in [
+            ('ahead', False, True), ('behind', True, False), ('diverged', True, False),
+            ('identical', False, True), ('offline', False, None), ('invalid', False, None),
+            ('no-version', False, None),
+        ]:
+            build = remote if relation == 'identical' else local
+            if relation == 'behind':
+                build = remote[:7] + local[7:]  # 同一短 SHA 仍需比较完整提交。
+            with self.subTest(relation=relation), patch.object(app, 'BASE_DIR', HOME.name), \
+                 patch.dict(os.environ, {'MUSE2API_BUILD_SHA': build}), \
+                 patch.object(app, '_read_local_version', return_value={'version': '1.6.20'}), \
+                 patch.object(app, '_github_update_get', side_effect=get) as fetch:
+                data = app._check_update_sync(force=True)
+                self.assertFalse(data['has_git'])
+                self.assertIs(data['has_update'], update)
+                self.assertIs(data['up_to_date'], current)
+                expected = {'offline': 'unknown', 'invalid': 'unknown', 'no-version': 'ahead'}
+                self.assertEqual(data['commit_relation'], expected.get(relation, relation))
+                self.assertEqual(bool(data['check_error']), current is None)
+                comparisons = [c.args[0] for c in fetch.call_args_list if '/compare/' in c.args[0]]
+                self.assertEqual(comparisons, [] if relation == 'identical' else [
+                    f'https://api.github.com/repos/{app.REPO_SLUG}/compare/{remote}...{build}'])
+                self.assertEqual(app._check_update_sync(), data)
+                self.assertEqual(fetch.call_count, 2 + len(comparisons))
+                app._UPDATE_CACHE['ts'] = 0
+                fetch.reset_mock()
+                app._check_update_sync()
+                self.assertEqual(fetch.call_count, 3 if relation in ('offline', 'invalid') else 2)
+
+    def test_archive_without_sha_only_flags_a_newer_release(self):
+        for version, update in [('1.6.9', False), ('1.6.10', False), ('1.6.11', True), ('invalid', False)]:
+            commits = SimpleNamespace(raise_for_status=lambda: None, json=lambda: [{'sha': 'b'*40}])
+            metadata = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'version': version})
+            with self.subTest(version=version), patch.object(app, 'BASE_DIR', HOME.name), \
+                 patch.dict(os.environ, {'MUSE2API_BUILD_SHA': ''}), \
+                 patch.object(app, '_read_local_version', return_value={'version': '1.6.10'}), \
+                 patch.object(app, '_github_update_get', side_effect=[commits, metadata]):
+                data = app._check_update_sync(force=True)
+                self.assertIs(data['has_update'], update)
+                self.assertIsNone(data['up_to_date'])
+
     def test_version_check_never_upgrades_or_masks_version(self):
         app._UPDATE_CACHE['ts']=0
         def get(url,**kwargs):
             body={'version':'1.6.10'} if 'raw.githubusercontent' in url else [{'sha':'abcdef01234','commit':{'message':'fix','committer':{'date':'2026-11-13'}}}]
+            if '/compare/' in url:
+                body = {'status': 'behind'}
             return SimpleNamespace(raise_for_status=lambda:None,json=lambda:body)
         with patch.object(app,'_read_local_version',return_value={'version':'1.6.9'}),patch.dict(os.environ,{'MUSE2API_BUILD_SHA':'1234567890'}),patch('requests.get',side_effect=get),patch.object(app,'_upgrade_from_github_sync') as upgrade:
             result=app._check_update_sync(force=True)

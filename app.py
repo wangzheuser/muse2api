@@ -3661,7 +3661,24 @@ def _ensure_git_repo(token: str = ""):
     _git(["config", "user.email", "czg86389-hub@users.noreply.github.com"])
 
 
-def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict:
+def _commit_relation(local: str, remote: str, token: str, headers: dict) -> str:
+    """Compare from the installed build's perspective, even in images without Git."""
+    if not all(re.fullmatch(r"[0-9a-f]{7,40}", sha) for sha in (local, remote)):
+        raise ValueError("Invalid commit ID")
+    if local == remote:
+        return "identical"
+    # GitHub reports the head (local) relative to the base (upstream).
+    response = _github_update_get(
+        f"https://api.github.com/repos/{REPO_SLUG}/compare/{remote}...{local}",
+        token=token, headers=headers, params={"per_page": 1})
+    response.raise_for_status()
+    relation = response.json()["status"]
+    if relation not in {"identical", "ahead", "behind", "diverged"}:
+        raise ValueError("Unknown comparison status")
+    return relation
+
+
+def _check_update_sync(force: bool = False, _auto_upgrade: bool = False, *, installed_commit: str = "") -> dict:
     """A check is read-only. Report installed files and remote state separately."""
     now = time.time()
     if not force and _UPDATE_CACHE["data"] and now - _UPDATE_CACHE["ts"] < 90:
@@ -3669,16 +3686,16 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     from urllib.parse import quote
     local = _read_local_version()
     local_version = str(local.get("version") or "unknown")
-    local_sha = os.environ.get("MUSE2API_BUILD_SHA", "").strip()
+    local_commit = installed_commit or os.environ.get("MUSE2API_BUILD_SHA", "").strip()
     has_git = os.path.exists(os.path.join(BASE_DIR, ".git"))
-    if not local_sha and has_git:
+    if not local_commit and has_git:
         result = _git(["rev-parse", "HEAD"])
         if result.returncode == 0:
-            local_sha = result.stdout.strip()
-    if not local_sha and os.path.isfile(_installed_sha_file()):
+            local_commit = result.stdout.strip()
+    if not local_commit and os.path.isfile(_installed_sha_file()):
         with open(_installed_sha_file()) as f:
-            local_sha = f.read().strip()
-    local_sha = local_sha[:7]
+            local_commit = f.read().strip()
+    local_commit = local_commit.lower()
     local_dirty = False
     if has_git:
         changed = _git(["status", "--porcelain", "--", *TRACKED_REPO_PATHS])
@@ -3717,11 +3734,25 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         highlights_en = list(remote.get("highlights_en") or [])
     except Exception:
         errors.append("远端版本文件读取失败")
-    verified = bool(local_sha and remote_sha and remote_version)
-    has_update = bool((local_sha and remote_sha and local_sha != remote_sha) or
-                      (remote_version and local_version != remote_version))
+    relation = "unknown"
+    # Refresh the remote tip on every cache miss, but immutable commits keep their ancestry.
+    pair = (local_commit, remote_commit)
+    previous = _UPDATE_CACHE.get("comparison")
+    if not force and previous and previous[0] == pair:
+        relation = previous[1]
+    elif local_commit and remote_commit:
+        try:
+            relation = _commit_relation(local_commit, remote_commit, token, headers)
+        except Exception:
+            errors.append("无法确认本地与上游的提交关系")
+    has_update = relation in {"behind", "diverged"}
+    if not local_commit and remote_commit and all(
+            re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){2}", v) for v in (local_version, remote_version)):
+        # Source archives may lack a build SHA. Only a strictly newer release is evidence.
+        has_update = tuple(map(int, remote_version.split("."))) > tuple(map(int, local_version.split(".")))
+    verified = relation != "unknown" and bool(remote_version)
     data = {"repo_url": REPO_URL, "repo_ref": REPO_REF, "has_git": has_git,
-            "local_version": local_version, "local_sha": local_sha,
+            "local_version": local_version, "local_sha": local_commit[:7], "commit_relation": relation,
             "remote_version": remote_version, "remote_sha": remote_sha, "remote_commit": remote_commit,
             "remote_msg": remote_msg, "remote_time": remote_time,
             "has_update": has_update, "up_to_date": (not has_update and not local_dirty) if verified else None,
@@ -3729,7 +3760,8 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
             "check_error": "; ".join(errors), "managed_deployment": MANAGED_DEPLOYMENT,
             "highlights": highlights, "highlights_en": highlights_en,
             "recent_commits": commits, "checked_at": int(now)}
-    _UPDATE_CACHE.update(ts=now, data=data)
+    cacheable = relation != "unknown" and len(local_commit) == len(remote_commit) == 40
+    _UPDATE_CACHE.update(ts=now, data=data, comparison=(pair, relation) if cacheable else None)
     return data
 
 
@@ -3792,10 +3824,7 @@ def _upgrade_from_github_sync() -> dict:
     with open(_installed_sha_file(), "w") as f:
         f.write(target)
     _UPDATE_CACHE["ts"] = 0.0
-    status = _check_update_sync(force=True, _auto_upgrade=False)
-    status["local_sha"] = target[:7]
-    status["has_update"] = bool(status.get("remote_sha") and status["remote_sha"] != target[:7])
-    status["up_to_date"] = not status["has_update"] if status.get("remote_sha") else None
+    status = _check_update_sync(force=True, installed_commit=target)
     return {"ok": True, "via": upgraded_via, "installed_sha": target,
             "message": f"已安装版本 {_read_local_version().get('version')} ({target[:7]})", "status": status}
 
