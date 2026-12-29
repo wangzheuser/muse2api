@@ -55,7 +55,7 @@ from config import API_KEY_FROM_ENV, CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
-                    MuseEngine, MuseGenerationError,
+                    MuseEngine, MuseGenerationError, MuseSubmissionUnknown,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseDeliveryError, MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
@@ -1447,7 +1447,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    on_diagnostic=None) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1462,13 +1463,13 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
                                       reference_images, on_acquired, on_account, on_queue,
-                                      on_error, queued, queue_timeout)
+                                      on_error, queued, queue_timeout, on_diagnostic)
     try:
         return _run_generation_locked(prompt, kind, timeout, account_id,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout, on_diagnostic=on_diagnostic)
     finally:
         GEN_LOCK.release()
 
@@ -1495,7 +1496,7 @@ def _hedge_error(errors: list[BaseException]) -> BaseException:
 
 
 def _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image, reference_images,
-                           on_acquired, on_account, on_queue, on_error, queued, queue_timeout):
+                           on_acquired, on_account, on_queue, on_error, queued, queue_timeout, on_diagnostic=None):
     """Run one video on two accounts at once; the first delivered video wins.
 
     The caller already holds two GEN_LOCK slots; each branch releases one.
@@ -1528,7 +1529,7 @@ def _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image, 
                 on_queue=on_queue if index == 0 else None,
                 on_error=on_error, queued=queued if index == 0 else 0.0,
                 queue_timeout=queue_timeout if index == 0 else VIDEO_HEDGE_LEASE_TIMEOUT,
-                stop_event=stops[index])
+                stop_event=stops[index], on_diagnostic=on_diagnostic, branch=index)
             results.put((index, True, res))
         except BaseException as exc:  # noqa: BLE001 - reported to the waiting caller
             results.put((index, False, exc))
@@ -1557,7 +1558,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+                    stop_event: threading.Event | None = None, on_diagnostic=None,
+                    branch=0) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -1656,6 +1658,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
                              old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
+            observations = {"stage": "prepare"}
             try:
                 _bind_account_proxy(cur_acc)
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
@@ -1667,6 +1670,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     raise MuseGenerationError("生成准备超时（不含排队时间），尚未发送本次提示词")
                 refs = list(reference_images or [])
                 engine_kwargs = {}
+                if on_diagnostic:
+                    engine_kwargs["observations"] = observations
                 if len(refs) == 1 and not reference_image:
                     reference_image = refs[0]
                 elif len(refs) > 1:
@@ -1677,19 +1682,24 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
-                store.mark(cur_acc["id"], True, "")
-                if kind == "video":
-                    res["video_completed_at"] = store.record_video_success(cur_acc["id"])
-                _sync_cookies(cur_acc["id"])
-                return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
+                _generation_callback(on_diagnostic, attempt + 1, branch, observations)
                 if cancelled():
                     raise MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
                 if isinstance(exc, MuseServiceBusyError):
                     _note_overload()
                 last_exc = _record_generation_failure(cur_acc, exc, kind=kind)
+            else:
+                # A local bookkeeping failure must never resubmit a completed generation.
+                store.mark(cur_acc["id"], True, "")
+                if kind == "video":
+                    res["video_completed_at"] = store.record_video_success(cur_acc["id"])
+                _sync_cookies(cur_acc["id"])
+                return res, cur_acc["id"]
             if on_error:
                 on_error(str(last_exc))
+            if isinstance(last_exc, MuseSubmissionUnknown):
+                raise last_exc
         # A retry that only ran out of time says less than the outage that caused it.
         if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
                                                                  MuseAttachmentRejectedError, MuseAuthError)):
@@ -1867,7 +1877,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error, on_diagnostic=timing.diagnostic)
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -2065,7 +2075,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error, on_diagnostic=timing.diagnostic)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -3651,7 +3661,24 @@ def _ensure_git_repo(token: str = ""):
     _git(["config", "user.email", "czg86389-hub@users.noreply.github.com"])
 
 
-def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict:
+def _commit_relation(local: str, remote: str, token: str, headers: dict) -> str:
+    """Compare from the installed build's perspective, even in images without Git."""
+    if not all(re.fullmatch(r"[0-9a-f]{7,40}", sha) for sha in (local, remote)):
+        raise ValueError("Invalid commit ID")
+    if local == remote:
+        return "identical"
+    # GitHub reports the head (local) relative to the base (upstream).
+    response = _github_update_get(
+        f"https://api.github.com/repos/{REPO_SLUG}/compare/{remote}...{local}",
+        token=token, headers=headers, params={"per_page": 1})
+    response.raise_for_status()
+    relation = response.json()["status"]
+    if relation not in {"identical", "ahead", "behind", "diverged"}:
+        raise ValueError("Unknown comparison status")
+    return relation
+
+
+def _check_update_sync(force: bool = False, _auto_upgrade: bool = False, *, installed_commit: str = "") -> dict:
     """A check is read-only. Report installed files and remote state separately."""
     now = time.time()
     if not force and _UPDATE_CACHE["data"] and now - _UPDATE_CACHE["ts"] < 90:
@@ -3659,16 +3686,16 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     from urllib.parse import quote
     local = _read_local_version()
     local_version = str(local.get("version") or "unknown")
-    local_sha = os.environ.get("MUSE2API_BUILD_SHA", "").strip()
+    local_commit = installed_commit or os.environ.get("MUSE2API_BUILD_SHA", "").strip()
     has_git = os.path.exists(os.path.join(BASE_DIR, ".git"))
-    if not local_sha and has_git:
+    if not local_commit and has_git:
         result = _git(["rev-parse", "HEAD"])
         if result.returncode == 0:
-            local_sha = result.stdout.strip()
-    if not local_sha and os.path.isfile(_installed_sha_file()):
+            local_commit = result.stdout.strip()
+    if not local_commit and os.path.isfile(_installed_sha_file()):
         with open(_installed_sha_file()) as f:
-            local_sha = f.read().strip()
-    local_sha = local_sha[:7]
+            local_commit = f.read().strip()
+    local_commit = local_commit.lower()
     local_dirty = False
     if has_git:
         changed = _git(["status", "--porcelain", "--", *TRACKED_REPO_PATHS])
@@ -3707,11 +3734,25 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         highlights_en = list(remote.get("highlights_en") or [])
     except Exception:
         errors.append("远端版本文件读取失败")
-    verified = bool(local_sha and remote_sha and remote_version)
-    has_update = bool((local_sha and remote_sha and local_sha != remote_sha) or
-                      (remote_version and local_version != remote_version))
+    relation = "unknown"
+    # Refresh the remote tip on every cache miss, but immutable commits keep their ancestry.
+    pair = (local_commit, remote_commit)
+    previous = _UPDATE_CACHE.get("comparison")
+    if not force and previous and previous[0] == pair:
+        relation = previous[1]
+    elif local_commit and remote_commit:
+        try:
+            relation = _commit_relation(local_commit, remote_commit, token, headers)
+        except Exception:
+            errors.append("无法确认本地与上游的提交关系")
+    has_update = relation in {"behind", "diverged"}
+    if not local_commit and remote_commit and all(
+            re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){2}", v) for v in (local_version, remote_version)):
+        # Source archives may lack a build SHA. Only a strictly newer release is evidence.
+        has_update = tuple(map(int, remote_version.split("."))) > tuple(map(int, local_version.split(".")))
+    verified = relation != "unknown" and bool(remote_version)
     data = {"repo_url": REPO_URL, "repo_ref": REPO_REF, "has_git": has_git,
-            "local_version": local_version, "local_sha": local_sha,
+            "local_version": local_version, "local_sha": local_commit[:7], "commit_relation": relation,
             "remote_version": remote_version, "remote_sha": remote_sha, "remote_commit": remote_commit,
             "remote_msg": remote_msg, "remote_time": remote_time,
             "has_update": has_update, "up_to_date": (not has_update and not local_dirty) if verified else None,
@@ -3719,7 +3760,8 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
             "check_error": "; ".join(errors), "managed_deployment": MANAGED_DEPLOYMENT,
             "highlights": highlights, "highlights_en": highlights_en,
             "recent_commits": commits, "checked_at": int(now)}
-    _UPDATE_CACHE.update(ts=now, data=data)
+    cacheable = relation != "unknown" and len(local_commit) == len(remote_commit) == 40
+    _UPDATE_CACHE.update(ts=now, data=data, comparison=(pair, relation) if cacheable else None)
     return data
 
 
@@ -3782,10 +3824,7 @@ def _upgrade_from_github_sync() -> dict:
     with open(_installed_sha_file(), "w") as f:
         f.write(target)
     _UPDATE_CACHE["ts"] = 0.0
-    status = _check_update_sync(force=True, _auto_upgrade=False)
-    status["local_sha"] = target[:7]
-    status["has_update"] = bool(status.get("remote_sha") and status["remote_sha"] != target[:7])
-    status["up_to_date"] = not status["has_update"] if status.get("remote_sha") else None
+    status = _check_update_sync(force=True, installed_commit=target)
     return {"ok": True, "via": upgraded_via, "installed_sha": target,
             "message": f"已安装版本 {_read_local_version().get('version')} ({target[:7]})", "status": status}
 

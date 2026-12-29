@@ -3484,26 +3484,29 @@ async function loadRepoStatus(force){
     const sameRelease = s.managed_deployment && s.has_update && !s.check_error &&
       s.local_sha && s.remote_sha && s.local_version && s.local_version === s.remote_version;
     const notify = s.has_update && !sameRelease && s.remote_sha !== _dismissedSha;
-    const state = sameRelease
-      ? (LANG === 'en' ? 'Same version, different commit' : '同版本，提交不同')
-      : LANG === 'en'
-        ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
-        : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
+    let state = LANG === 'en'
+      ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
+      : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
+    if (s.commit_relation === 'ahead') state = LANG === 'en' ? 'Local build ahead of upstream' : '本地领先上游';
+    else if (s.commit_relation === 'behind') state = LANG === 'en' ? 'Local build behind upstream' : '本地落后上游';
+    else if (s.commit_relation === 'diverged') state = LANG === 'en' ? 'Branches diverged, merge manually' : '分支已分叉，需手动合并';
+    else if (sameRelease) state = LANG === 'en' ? 'Same version, different commit' : '同版本，提交不同';
     badge.className = 'badge ' + (notify ? 'warn' : s.up_to_date === true ? 'ok' : 'mute');
     badge.textContent = `${state} · ${lVer} (${s.local_sha || 'unknown'})`;
     topBtn.classList.toggle('updpill-alert', !!notify);
     topBtn.innerHTML = `📦 <span id="repoTopTxt">${esc(lVer)}${s.has_update && !notify ? '' : ' · ' + esc(state)}</span>`;
     const bannerHighlights = LANG === 'en' ? (s.highlights_en || s.highlights) : s.highlights;
     $('updBannerVer').textContent = rVer + ' (' + (s.remote_sha || 'unknown') + ')';
-    $('updBannerMsg').textContent = s.managed_deployment
-      ? (LANG === 'en' ? 'Rebuild and switch the configured image to update.' : '请从配置的仓库分支重建并切换镜像。')
-      : ((bannerHighlights || [])[0] || s.remote_msg || state);
+    const managedHint = s.commit_relation === 'diverged'
+      ? (LANG === 'en' ? 'Merge upstream changes into your branch before rebuilding.' : '请先将上游改动合入自用分支，再重建镜像。')
+      : (LANG === 'en' ? 'Rebuild and switch the configured image to update.' : '请从配置的仓库分支重建并切换镜像。');
+    $('updBannerMsg').textContent = s.managed_deployment ? managedHint : ((bannerHighlights || [])[0] || s.remote_msg || state);
     banner.classList.toggle('show', !!notify && !!s.remote_sha);
     desc.innerHTML = `${LANG === 'en' ? 'Installed version: ' : '当前已部署版本：'}<code>${esc(lVer)}</code>（Commit: <code>${esc(s.local_sha || '—')}</code>） · ` +
       `${LANG === 'en' ? 'Update source: ' : '更新来源：'}<a href="${esc(s.repo_url)}" target="_blank">${esc(s.repo_url)}</a> / <code>${esc(s.repo_ref || 'main')}</code><br>` +
       `${LANG === 'en' ? 'Remote version: ' : '远端版本：'}<code>${esc(s.remote_version || '未知')}</code>（Commit: <code>${esc(s.remote_sha || '—')}</code>）` +
       (s.check_error ? `<br>${esc(s.check_error)}` : '') +
-      (s.managed_deployment ? '<br>此实例通过镜像部署，更新需从上述分支构建并切换容器。' : '');
+      (s.managed_deployment && s.has_update ? '<br>' + managedHint : '');
     for (const id of ['btnRepoPull', 'btnBannerUpgrade']) {
       const btn = $(id); if (btn) btn.disabled = !!s.managed_deployment;
     }
